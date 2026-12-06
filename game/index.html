@@ -1,0 +1,289 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Driftlight Cartographer</title>
+<style>
+  html,body{margin:0;height:100%;background:#050914;overflow:hidden;font-family:Georgia,serif}
+  canvas{display:block;width:100vw;height:100vh}
+</style>
+</head>
+<body>
+<canvas id="view" width="1280" height="720"></canvas>
+<script>
+"use strict";
+const canvas = document.getElementById("view");
+const ctx = canvas.getContext("2d");
+const params = new URLSearchParams(location.search);
+const shot = params.get("shot") || "";
+let seed = Number(params.get("seed") || 7);
+function rand() { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; }
+
+const WORLD = { w: 4200, h: 2600 };
+const stars = [];
+for (let i = 0; i < 900; i++) stars.push({ x: rand() * WORLD.w, y: rand() * WORLD.h, r: rand() * 1.8 + 0.4, tw: rand() * 6.28 });
+const nebulae = [];
+for (let i = 0; i < 14; i++) nebulae.push({ x: rand() * WORLD.w, y: rand() * WORLD.h, r: 220 + rand() * 380, hue: [265, 205, 320, 170][i % 4] });
+
+const planetDefs = [
+  ["Vesperine", 620, 520, 92, "#e8a56b", "Amber dunes hide a singing glass reef."],
+  ["Ondara", 1500, 380, 120, "#5fb8c9", "A shallow ocean world; tides keep perfect time."],
+  ["Threnos", 2350, 700, 78, "#9a7fd4", "Violet basalt spires hum at dawn."],
+  ["Calyx", 3250, 450, 105, "#7fc97f", "Fern forests grow in spiral canyons."],
+  ["Mirelle", 900, 1650, 84, "#d46b8a", "Pink salt flats mirror two moons."],
+  ["Aurum Deep", 2050, 1550, 130, "#e3c15a", "Golden gas giant with a calm eye."],
+  ["Nixhaven", 3050, 1750, 88, "#bcd8ea", "Ice harbours carved by patient currents."],
+  ["Emberfall", 3750, 1250, 72, "#e06a4a", "Lava rivers spell old star charts."]
+];
+const planets = planetDefs.map(function (d, i) {
+  return { name: d[0], x: d[1], y: d[2], r: d[3], color: d[4], note: d[5], scanned: false, ring: i % 3 === 1, phase: rand() * 6.28 };
+});
+const rocks = [];
+for (let i = 0; i < 70; i++) rocks.push({ x: rand() * WORLD.w, y: rand() * WORLD.h, r: 8 + rand() * 22, vx: (rand() - 0.5) * 14, vy: (rand() - 0.5) * 14, spin: rand() * 6.28 });
+
+const ship = { x: 420, y: 1250, vx: 0, vy: 0, angle: -0.4, fuel: 100, hull: 100, samples: 0 };
+let mode = shot === "end" ? "won" : "playing";
+let log = ["Cartographer awake. Chart six worlds to complete the Driftlight atlas."];
+let message = "WASD / arrows to fly · mouse aims · E scans a nearby world · Shift boosts";
+let scanProgress = 0;
+let elapsed = 0;
+const keys = {};
+let mouse = { x: 900, y: 300, down: false };
+
+if (shot === "play" || shot === "end") {
+  ship.x = 1320; ship.y = 560; ship.angle = -0.7; ship.fuel = 76; ship.hull = 92; ship.samples = 3;
+  planets[0].scanned = true; planets[1].scanned = true; planets[4].scanned = true;
+  log = ["Vesperine charted: singing glass reef.", "Ondara charted: tides keep perfect time.", "Mirelle charted: pink salt mirrors.", "Approaching Ondara's moon lane."];
+  message = "Hold E near a world to scan it";
+}
+if (shot === "end") { ship.samples = 6; planets[2].scanned = true; planets[3].scanned = true; planets[5].scanned = true; }
+
+addEventListener("keydown", function (e) {
+  keys[e.key.toLowerCase()] = true;
+  if (e.key === " ") e.preventDefault();
+  if (e.key.toLowerCase() === "r" && mode !== "playing") location.reload();
+});
+addEventListener("keyup", function (e) { keys[e.key.toLowerCase()] = false; });
+canvas.addEventListener("mousemove", function (e) { mouse.x = e.clientX; mouse.y = e.clientY; });
+canvas.addEventListener("mousedown", function () { mouse.down = true; });
+addEventListener("mouseup", function () { mouse.down = false; });
+
+let audio = null;
+function beep(freq, dur) {
+  try {
+    audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+    const o = audio.createOscillator(), g = audio.createGain();
+    o.frequency.value = freq; g.gain.value = 0.05;
+    o.connect(g); g.connect(audio.destination); o.start(); o.stop(audio.currentTime + dur);
+  } catch (err) { /* sound is optional */ }
+}
+
+function nearestPlanet() {
+  let best = null, bestDist = 1e9;
+  for (const p of planets) {
+    const d = Math.hypot(p.x - ship.x, p.y - ship.y) - p.r;
+    if (d < bestDist) { bestDist = d; best = p; }
+  }
+  return { planet: best, dist: bestDist };
+}
+
+function update(dt) {
+  if (mode !== "playing") return;
+  elapsed += dt;
+  const boost = keys["shift"] ? 2.1 : 1;
+  const thrust = 260 * boost;
+  if (keys["w"] || keys["arrowup"]) ship.vy -= thrust * dt;
+  if (keys["s"] || keys["arrowdown"]) ship.vy += thrust * dt;
+  if (keys["a"] || keys["arrowleft"]) ship.vx -= thrust * dt;
+  if (keys["d"] || keys["arrowright"]) ship.vx += thrust * dt;
+  if (mouse.down) {
+    const cam = camera();
+    const dx = mouse.x + cam.x - ship.x, dy = mouse.y + cam.y - ship.y;
+    const len = Math.hypot(dx, dy) || 1;
+    ship.vx += dx / len * thrust * dt; ship.vy += dy / len * thrust * dt;
+  }
+  const moving = Math.hypot(ship.vx, ship.vy);
+  if (moving > 4) {
+    ship.angle = Math.atan2(ship.vy, ship.vx);
+    ship.fuel = Math.max(0, ship.fuel - dt * (boost > 1 ? 2.4 : 0.9));
+  }
+  ship.vx *= Math.pow(0.35, dt); ship.vy *= Math.pow(0.35, dt);
+  ship.x = Math.max(30, Math.min(WORLD.w - 30, ship.x + ship.vx * dt));
+  ship.y = Math.max(30, Math.min(WORLD.h - 30, ship.y + ship.vy * dt));
+
+  for (const rock of rocks) {
+    rock.x += rock.vx * dt; rock.y += rock.vy * dt; rock.spin += dt * 0.4;
+    if (rock.x < 0 || rock.x > WORLD.w) rock.vx *= -1;
+    if (rock.y < 0 || rock.y > WORLD.h) rock.vy *= -1;
+    if (Math.hypot(rock.x - ship.x, rock.y - ship.y) < rock.r + 16 && moving > 60) {
+      ship.hull = Math.max(0, ship.hull - 6);
+      ship.vx *= -0.5; ship.vy *= -0.5;
+      log.unshift("Asteroid kiss! Hull at " + Math.round(ship.hull) + "%.");
+      beep(110, 0.18);
+    }
+  }
+
+  const near = nearestPlanet();
+  if (keys["e"] && near.dist < 150 && !near.planet.scanned) {
+    scanProgress += dt / 1.6;
+    message = "Scanning " + near.planet.name + "… " + Math.round(scanProgress * 100) + "%";
+    if (scanProgress >= 1) {
+      near.planet.scanned = true; ship.samples += 1; scanProgress = 0;
+      ship.fuel = Math.min(100, ship.fuel + 18);
+      log.unshift(near.planet.name + " charted: " + near.planet.note);
+      message = near.planet.name + " added to the atlas (" + ship.samples + "/6)";
+      beep(660, 0.15); setTimeout(function () { beep(880, 0.2); }, 140);
+      if (ship.samples >= 6) { mode = "won"; log.unshift("Atlas complete. The Driftlight route is yours."); }
+    }
+  } else {
+    scanProgress = Math.max(0, scanProgress - dt);
+    if (near.dist < 150 && !near.planet.scanned) message = "Press and hold E to scan " + near.planet.name;
+  }
+  if (ship.fuel <= 0 || ship.hull <= 0) { mode = "lost"; log.unshift("The cartographer drifts, waiting for a tow."); }
+  log = log.slice(0, 6);
+}
+
+function camera() {
+  return {
+    x: Math.max(0, Math.min(WORLD.w - canvas.width, ship.x - canvas.width / 2)),
+    y: Math.max(0, Math.min(WORLD.h - canvas.height, ship.y - canvas.height / 2))
+  };
+}
+
+function drawPlanet(p, cam, t) {
+  const x = p.x - cam.x, y = p.y - cam.y;
+  if (x < -260 || y < -260 || x > canvas.width + 260 || y > canvas.height + 260) return;
+  const glow = ctx.createRadialGradient(x, y, p.r * 0.4, x, y, p.r * 2.1);
+  glow.addColorStop(0, p.color + "55"); glow.addColorStop(1, "transparent");
+  ctx.fillStyle = glow; ctx.beginPath(); ctx.arc(x, y, p.r * 2.1, 0, 6.29); ctx.fill();
+  const body = ctx.createRadialGradient(x - p.r * 0.4, y - p.r * 0.4, p.r * 0.15, x, y, p.r);
+  body.addColorStop(0, "#ffffff"); body.addColorStop(0.35, p.color); body.addColorStop(1, "#141c33");
+  ctx.fillStyle = body; ctx.beginPath(); ctx.arc(x, y, p.r, 0, 6.29); ctx.fill();
+  ctx.save(); ctx.beginPath(); ctx.arc(x, y, p.r, 0, 6.29); ctx.clip();
+  ctx.globalAlpha = 0.25; ctx.fillStyle = "#0b1020";
+  for (let i = 0; i < 5; i++) {
+    const bx = x + Math.sin(p.phase + i * 1.7 + t * 0.02) * p.r * 0.55;
+    ctx.beginPath(); ctx.ellipse(bx, y - p.r * 0.5 + i * p.r * 0.28, p.r * 0.55, p.r * 0.13, 0.3, 0, 6.29); ctx.fill();
+  }
+  ctx.restore(); ctx.globalAlpha = 1;
+  if (p.ring) {
+    ctx.strokeStyle = p.color + "aa"; ctx.lineWidth = 7;
+    ctx.beginPath(); ctx.ellipse(x, y, p.r * 1.55, p.r * 0.42, -0.32, 0, 6.29); ctx.stroke();
+  }
+  ctx.fillStyle = p.scanned ? "#9fe8b1" : "#e8ecf7";
+  ctx.font = "bold 19px Georgia"; ctx.textAlign = "center";
+  ctx.fillText((p.scanned ? "✓ " : "") + p.name, x, y + p.r + 30);
+}
+
+function drawShip(cam, t) {
+  const x = ship.x - cam.x, y = ship.y - cam.y;
+  ctx.save(); ctx.translate(x, y); ctx.rotate(ship.angle);
+  const flame = 16 + Math.sin(t * 18) * 5 + Math.hypot(ship.vx, ship.vy) * 0.05;
+  ctx.fillStyle = "#ffb84d";
+  ctx.beginPath(); ctx.moveTo(-18, 0); ctx.lineTo(-18 - flame, 6); ctx.lineTo(-18 - flame, -6); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = "#dfe7f5";
+  ctx.beginPath(); ctx.moveTo(30, 0); ctx.lineTo(-16, 15); ctx.lineTo(-8, 0); ctx.lineTo(-16, -15); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = "#5fb8c9";
+  ctx.beginPath(); ctx.moveTo(4, 10); ctx.lineTo(-20, 30); ctx.lineTo(-24, 8); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(4, -10); ctx.lineTo(-20, -30); ctx.lineTo(-24, -8); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = "#22304f"; ctx.beginPath(); ctx.arc(10, 0, 6, 0, 6.29); ctx.fill();
+  ctx.restore();
+  if (scanProgress > 0) {
+    ctx.strokeStyle = "#9fe8b1"; ctx.lineWidth = 5;
+    ctx.beginPath(); ctx.arc(x, y, 52, -1.57, -1.57 + scanProgress * 6.28); ctx.stroke();
+  }
+}
+
+function panel(x, y, w, h) {
+  ctx.fillStyle = "rgba(8,14,30,0.82)"; ctx.strokeStyle = "rgba(150,180,230,0.5)"; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.roundRect(x, y, w, h, 14); ctx.fill(); ctx.stroke();
+}
+function bar(x, y, w, label, value, color) {
+  ctx.fillStyle = "#cdd8ee"; ctx.font = "15px Georgia"; ctx.textAlign = "left";
+  ctx.fillText(label, x, y + 5);
+  ctx.fillStyle = "rgba(255,255,255,0.16)"; ctx.fillRect(x + 62, y - 8, w, 13);
+  ctx.fillStyle = color; ctx.fillRect(x + 62, y - 8, w * Math.max(0, Math.min(100, value)) / 100, 13);
+  ctx.fillStyle = "#fff"; ctx.fillText(Math.round(value) + "", x + 68 + w, y + 5);
+}
+
+function draw(t) {
+  const cam = camera();
+  const sky = ctx.createLinearGradient(0, 0, 0, canvas.height);
+  sky.addColorStop(0, "#071026"); sky.addColorStop(1, "#120a2a");
+  ctx.fillStyle = sky; ctx.fillRect(0, 0, canvas.width, canvas.height);
+  for (const n of nebulae) {
+    const x = n.x - cam.x * 0.7, y = n.y - cam.y * 0.7;
+    const g = ctx.createRadialGradient(x, y, 0, x, y, n.r);
+    g.addColorStop(0, "hsla(" + n.hue + ",80%,60%,0.20)"); g.addColorStop(1, "transparent");
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, n.r, 0, 6.29); ctx.fill();
+  }
+  for (const s of stars) {
+    const x = s.x - cam.x, y = s.y - cam.y;
+    if (x < 0 || y < 0 || x > canvas.width || y > canvas.height) continue;
+    ctx.globalAlpha = 0.55 + 0.45 * Math.sin(t * 2 + s.tw);
+    ctx.fillStyle = "#ffffff"; ctx.beginPath(); ctx.arc(x, y, s.r, 0, 6.29); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  for (const p of planets) drawPlanet(p, cam, t);
+  ctx.fillStyle = "#8a7f72";
+  for (const rock of rocks) {
+    const x = rock.x - cam.x, y = rock.y - cam.y;
+    if (x < -60 || y < -60 || x > canvas.width + 60 || y > canvas.height + 60) continue;
+    ctx.save(); ctx.translate(x, y); ctx.rotate(rock.spin);
+    ctx.beginPath();
+    for (let i = 0; i < 7; i++) {
+      const a = i / 7 * 6.28, rr = rock.r * (0.75 + ((i * 37) % 10) / 28);
+      if (i === 0) ctx.moveTo(Math.cos(a) * rr, Math.sin(a) * rr); else ctx.lineTo(Math.cos(a) * rr, Math.sin(a) * rr);
+    }
+    ctx.closePath(); ctx.fill(); ctx.restore();
+  }
+  drawShip(cam, t);
+
+  panel(18, 16, 430, 132);
+  ctx.fillStyle = "#f4e9c8"; ctx.font = "bold 27px Georgia"; ctx.textAlign = "left";
+  ctx.fillText("✦ Driftlight Cartographer", 36, 50);
+  bar(36, 82, 220, "Fuel", ship.fuel, "#ffb84d");
+  bar(36, 110, 220, "Hull", ship.hull, "#7fd48a");
+  ctx.fillStyle = "#cdd8ee"; ctx.font = "16px Georgia";
+  ctx.fillText("Worlds charted: " + ship.samples + " / 6", 36, 138);
+
+  panel(18, canvas.height - 196, 560, 178);
+  ctx.fillStyle = "#f4e9c8"; ctx.font = "bold 18px Georgia";
+  ctx.fillText("Expedition log", 36, canvas.height - 164);
+  ctx.fillStyle = "#dbe5f7"; ctx.font = "15.5px Georgia";
+  log.forEach(function (line, i) { ctx.fillText("• " + line, 36, canvas.height - 136 + i * 24); });
+
+  const mx = canvas.width - 238, my = 16, mw = 220, mh = 140;
+  panel(mx, my, mw, mh);
+  ctx.fillStyle = "#f4e9c8"; ctx.font = "bold 15px Georgia"; ctx.fillText("Star map", mx + 14, my + 24);
+  for (const p of planets) {
+    ctx.fillStyle = p.scanned ? "#9fe8b1" : p.color;
+    ctx.beginPath(); ctx.arc(mx + 12 + p.x / WORLD.w * (mw - 24), my + 36 + p.y / WORLD.h * (mh - 48), 4.5, 0, 6.29); ctx.fill();
+  }
+  ctx.fillStyle = "#ffffff";
+  ctx.beginPath(); ctx.arc(mx + 12 + ship.x / WORLD.w * (mw - 24), my + 36 + ship.y / WORLD.h * (mh - 48), 3.5, 0, 6.29); ctx.fill();
+
+  ctx.fillStyle = "rgba(5,9,20,0.75)";
+  ctx.beginPath(); ctx.roundRect(canvas.width / 2 - 360, canvas.height - 52, 720, 38, 12); ctx.fill();
+  ctx.fillStyle = "#eef3ff"; ctx.font = "16.5px Georgia"; ctx.textAlign = "center";
+  ctx.fillText(message, canvas.width / 2, canvas.height - 27);
+
+  if (mode !== "playing") {
+    ctx.fillStyle = "rgba(4,7,16,0.62)"; ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = "#f4e9c8"; ctx.font = "bold 58px Georgia"; ctx.textAlign = "center";
+    ctx.fillText(mode === "won" ? "Atlas Complete ✦" : "Adrift…", canvas.width / 2, canvas.height / 2 - 30);
+    ctx.fillStyle = "#e8ecf7"; ctx.font = "23px Georgia";
+    ctx.fillText(mode === "won" ? "Six worlds charted. The Driftlight route is open." : "Reload to fly again, cartographer.", canvas.width / 2, canvas.height / 2 + 24);
+  }
+}
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  update(dt); draw(now / 1000);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
